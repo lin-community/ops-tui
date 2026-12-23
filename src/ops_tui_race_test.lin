@@ -1,0 +1,172 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import sysinfo
+import tui
+
+@Test
+fun TestProbeAndLogStateConcurrentRace(t: ^testing.Test) {
+	let targets = [EndpointTarget{ name: "api"; url: "https://api.example.com/healthz" }, EndpointTarget{ name: "auth"; url: "https://auth.example.com/ready" }, EndpointTarget{ name: "db"; url: "http://127.0.0.1:8080/status" }]
+	let probeState = match ProbeState.New(targets) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ProbeState.New failed: " + e.ToString())
+			return
+		}
+	}
+	let logs = match LogRing.New(32) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("LogRing.New failed: " + e.ToString())
+			return
+		}
+	}
+	let term = match tui.MockTerminal.New(80, 24) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("MockTerminal.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	let responses = Map[String, ProbeResult].New()
+	responses.Set("api", ProbeResult{
+		name: "api"
+		url: "https://api.example.com/healthz"
+		health: .Healthy
+		statusCode: 200
+		latencyMs: 12
+		checkedAtMs: 1
+		detail: "OK"
+	})
+	responses.Set("auth", ProbeResult{
+		name: "auth"
+		url: "https://auth.example.com/ready"
+		health: .Degraded
+		statusCode: 429
+		latencyMs: 45
+		checkedAtMs: 1
+		detail: "Rate Limited"
+	})
+	responses.Set("db", ProbeResult{
+		name: "db"
+		url: "http://127.0.0.1:8080/status"
+		health: .Down
+		statusCode: 503
+		latencyMs: 88
+		checkedAtMs: 1
+		detail: "Unavailable"
+	})
+	let mockProbe = MockProbe.New(responses)
+
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let ps = probeState
+		let lr = logs
+		let tm = term
+		let mp = mockProbe
+		let task = spawn {
+			var ops: I64 = 0
+			var i: I64 = 0
+			for i < 200 {
+				if i % 10 == 0 {
+					let res = ps.ProbeAll(mp, (wid * 1000 + i) as I64)
+					if res.Len() == 3 {
+						ops += 1
+					}
+				} else {
+					let snapRes = ps.Results()
+					if snapRes.Len() == 3 {
+						ops += 1
+					}
+				}
+				lr.Push((wid * 1000 + i) as I64, if i % 3 == 0 { .Warn } else { .Info }, "worker-" + wid.ToString(), "event-" + i.ToString() + " 中文")
+				if i % 25 == 0 {
+					let lines = lr.FormatLines()
+					if lines.Len() > 0 {
+						match tm.WriteAnsi(lines[0] + "\n") {
+							.Ok(_) => {
+								ops += 1
+							}
+							.Err(_) => {}
+						}
+					}
+				}
+				i += 1
+			}
+			ops
+		}
+		tasks.Push(task)
+		w += 1
+	}
+
+	var totalOps: I64 = 0
+	var k: I64 = 0
+	for k < tasks.Len() {
+		totalOps += tasks[k].Join()
+		k += 1
+	}
+	t.Equal(totalOps, 4 * 200 + 4 * 8)
+	t.Equal(logs.Len(), 32)
+	t.Equal(logs.DroppedCount(), 800 - 32)
+	t.Equal(probeState.Count(), 3)
+	t.Assert(term.WriteCount() == 4 * 8)
+
+	// Verify headless Overview rendering works alongside populated concurrent state.
+	let snap = sysinfo.SystemSnapshot{
+		host: sysinfo.HostInfo{
+			os: "linux"
+			arch: "amd64"
+			hostname: "ops-node-01"
+			uptimeSec: 3661
+		}
+		cpu: sysinfo.CpuInfo{
+			logicalCores: 8
+			modelName: "Virtual CPU"
+			loadAvg1m: 2.0
+			loadAvg5m: 1.5
+			loadAvg15m: 1.0
+		}
+		memory: sysinfo.MemoryInfo{
+			totalBytes: 16 * 1024 * 1024 * 1024
+			availableBytes: 10 * 1024 * 1024 * 1024
+			usedBytes: 6 * 1024 * 1024 * 1024
+			swapTotalBytes: 0
+			swapFreeBytes: 0
+		}
+		process: sysinfo.ProcessInfo{
+			pid: 42
+			name: "ops-tui"
+			rssBytes: 24 * 1024 * 1024
+			threads: 4
+		}
+	}
+	let model = Model{
+		activeTab: .Logs
+		snapshot: snap
+		probeState: probeState
+		logs: logs
+		theme: OpsTheme.CyanEditorial()
+		width: 80
+		height: 24
+	}
+	let buf = match tui.ScreenBuffer.New(80, 24) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ScreenBuffer.New failed: " + e.ToString())
+			return
+		}
+	}
+	View(model, buf)
+	let prev = match tui.ScreenBuffer.New(80, 24) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ScreenBuffer.New failed: " + e.ToString())
+			return
+		}
+	}
+	let diff = buf.DiffAnsi(prev, false)
+	t.Assert(diff.Len() > 0)
+}

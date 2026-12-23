@@ -1,0 +1,103 @@
+//! Bounded HTTP/HTTPS endpoint probe backed by pure-Lin `grove.http` (`followRedirects: false`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import grove.http as ghttp
+import std.time
+import tui
+
+/// Pure-Lin HTTP health probe with redirects disabled and strict response/header/time budgets.
+pub struct GroveHttpProbe {
+	client: ghttp.Client
+	maxUrlBytes: I64
+}
+
+def GroveHttpProbe {
+	/// Constructs a `GroveHttpProbe` using default `OpsLimits`.
+	pub fun New() -> GroveHttpProbe ! OpsError {
+		GroveHttpProbe.NewWithLimits(OpsLimits.Default())
+	}
+
+	/// Constructs a `GroveHttpProbe` enforcing `limits` with `followRedirects: false`.
+	pub fun NewWithLimits(limits: OpsLimits) -> GroveHttpProbe ! OpsError {
+		if limits.probeTimeoutMs <= 0 || limits.maxResponseBytes <= 0 || limits.maxHeaderBytes <= 0 || limits.maxUrlBytes <= 0 {
+			return .Err(OpsError.New(.InvalidConfig, "probe limits must be positive"))
+		}
+		let opts = ghttp.ClientOptions{
+			userAgent: "ops-tui/" + VERSION
+			connectTimeoutMs: limits.probeTimeoutMs
+			ioTimeoutMs: limits.probeTimeoutMs
+			maxResponseBytes: limits.maxResponseBytes
+			maxHeaderBytes: limits.maxHeaderBytes
+			maxRedirects: 0
+			autoDecompress: false
+			followRedirects: false
+			enableCookies: false
+			maxRetries: 0
+			pool: ghttp.PoolOptions{ enabled: false }
+		}
+		let client = match ghttp.Client.New(opts) {
+			.Ok(c) => c
+			.Err(e) => return .Err(OpsError.New(.InvalidConfig, e.ToString()))
+		}
+		.Ok(GroveHttpProbe{ client: client; maxUrlBytes: limits.maxUrlBytes })
+	}
+
+	/// Releases any idle pooled connections owned by the underlying HTTP client.
+	pub fun Close(self) {
+		self.client.CloseIdleConnections()
+	}
+}
+
+def GroveHttpProbe: EndpointProbe {
+	pub fun Probe(self, target: EndpointTarget, nowMs: I64) -> ProbeResult {
+		match ValidateProbeUrl(target.url, self.maxUrlBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				return ProbeResult{
+					name: tui.SanitizeText(target.name)
+					url: tui.SanitizeText(target.url)
+					health: .Down
+					statusCode: 0
+					latencyMs: 0
+					checkedAtMs: nowMs
+					detail: tui.SanitizeText(e.message)
+				}
+			}
+		}
+		let startNs = time.NowNanos()
+		let resp = match self.client.Get(target.url) {
+			.Ok(r) => r
+			.Err(e) => {
+				let elapsedMs = (time.NowNanos() - startNs) / 1_000_000
+				return ProbeResult{
+					name: tui.SanitizeText(target.name)
+					url: tui.SanitizeText(target.url)
+					health: .Down
+					statusCode: 0
+					latencyMs: if elapsedMs < 0 { 0 } else { elapsedMs }
+					checkedAtMs: nowMs
+					detail: tui.SanitizeText(e.ToString())
+				}
+			}
+		}
+		let elapsedMs = (time.NowNanos() - startNs) / 1_000_000
+		let health: ProbeHealth = if resp.status >= 200 && resp.status < 300 {
+			.Healthy
+		} else if resp.status >= 300 && resp.status < 500 {
+			.Degraded
+		} else {
+			.Down
+		}
+		let detail = if resp.statusText.Len() > 0 { tui.SanitizeText(resp.statusText) } else { "HTTP " + resp.status.ToString() }
+		ProbeResult{
+			name: tui.SanitizeText(target.name)
+			url: tui.SanitizeText(target.url)
+			health: health
+			statusCode: resp.status
+			latencyMs: if elapsedMs < 0 { 0 } else { elapsedMs }
+			checkedAtMs: nowMs
+			detail: detail
+		}
+	}
+}

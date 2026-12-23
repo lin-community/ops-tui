@@ -1,0 +1,13 @@
+[package]
+name = "ops-tui"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Zero-FFI full-screen terminal operations dashboard built on tui, sysinfo, and grove.http."
+description_zh = "基于 tui、sysinfo 与 grove.http 构建的零 FFI 全屏运维终端监控看板。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/tui" = ">=0.1.0"
+"lin-community/sysinfo" = ">=0.1.0"
+"lin-community/grove" = ">=0.3.3"

@@ -1,0 +1,579 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+import sysinfo
+import tui
+
+fun BufferText(buf: tui.ScreenBuffer) -> String {
+	let sb = StringBuilder.New()
+	var y: I64 = 0
+	for y < buf.Height() {
+		var x: I64 = 0
+		for x < buf.Width() {
+			match buf.GetCell(x, y) {
+				.Some(c) => {
+					if c.ch.Len() > 0 {
+						sb.Append(c.ch)
+					}
+				}
+				.None => {}
+			}
+			x += 1
+		}
+		sb.Append("\n")
+		y += 1
+	}
+	sb.Build()
+}
+
+fun SampleSnapshot() -> sysinfo.SystemSnapshot {
+	sysinfo.SystemSnapshot{
+		host: sysinfo.HostInfo{
+			os: "linux"
+			arch: "amd64"
+			hostname: "prod-edge-01"
+			uptimeSec: 90061
+		}
+		cpu: sysinfo.CpuInfo{
+			logicalCores: 4
+			modelName: "Lin Virtual Core"
+			loadAvg1m: 1.5
+			loadAvg5m: 1.25
+			loadAvg15m: 0.9
+		}
+		memory: sysinfo.MemoryInfo{
+			totalBytes: 8 * 1024 * 1024 * 1024
+			availableBytes: 3 * 1024 * 1024 * 1024
+			usedBytes: 5 * 1024 * 1024 * 1024
+			swapTotalBytes: 2 * 1024 * 1024 * 1024
+			swapFreeBytes: 1536 * 1024 * 1024
+		}
+		process: sysinfo.ProcessInfo{
+			pid: 1337
+			name: "ops-tui"
+			rssBytes: 48 * 1024 * 1024
+			threads: 6
+		}
+	}
+}
+
+fun SampleTargets() -> List[EndpointTarget] {
+	[EndpointTarget{ name: "api"; url: "https://api.example.com/healthz" }, EndpointTarget{ name: "auth"; url: "https://auth.example.com/readyz" }, EndpointTarget{ name: "ingest"; url: "http://127.0.0.1:9000/ping" }]
+}
+
+fun SampleMockProbe() -> MockProbe {
+	let m = Map[String, ProbeResult].New()
+	m.Set("api", ProbeResult{
+		name: "api"
+		url: "https://api.example.com/healthz"
+		health: .Healthy
+		statusCode: 200
+		latencyMs: 14
+		checkedAtMs: 1000
+		detail: "OK"
+	})
+	m.Set("auth", ProbeResult{
+		name: "auth"
+		url: "https://auth.example.com/readyz"
+		health: .Degraded
+		statusCode: 302
+		latencyMs: 37
+		checkedAtMs: 1000
+		detail: "Found"
+	})
+	m.Set("ingest", ProbeResult{
+		name: "ingest"
+		url: "http://127.0.0.1:9000/ping"
+		health: .Down
+		statusCode: 503
+		latencyMs: 120
+		checkedAtMs: 1000
+		detail: "Err\x1B[31mDown"
+	})
+	MockProbe.New(m)
+}
+
+@Test
+fun TestDesignTokensAndThemePresets(t: ^testing.Test) {
+	let cyan = OpsTheme.CyanEditorial()
+	t.Equal(cyan.primary.ToHex(), "#0EA5E9")
+	t.Equal(cyan.accent.ToHex(), "#06B6D4")
+	t.Equal(cyan.success.ToHex(), "#10B981")
+	t.Equal(cyan.warn.ToHex(), "#F59E0B")
+	t.Equal(cyan.error.ToHex(), "#F43F5E")
+	t.Assert(!cyan.noColor)
+
+	t.Equal(cyan.SeverityColor(0.20).ToHex(), "#10B981")
+	t.Equal(cyan.SeverityColor(0.70).ToHex(), "#F59E0B")
+	t.Equal(cyan.SeverityColor(0.95).ToHex(), "#F43F5E")
+
+	let dark = OpsTheme.MidnightDark()
+	let light = OpsTheme.EditorialLight()
+	t.Assert(dark.primary.ToHex() != cyan.primary.ToHex())
+	t.Equal(light.primary.ToHex(), "#0EA5E9")
+
+	let nc = OpsTheme.ForNoColor(true)
+	t.Assert(nc.noColor)
+	t.Equal(nc.SeverityColor(0.99).ToHex(), "default")
+}
+
+@Test
+fun TestOverviewEndpointsLogsColorAndNoColorSnapshots(t: ^testing.Test) {
+	let targets = SampleTargets()
+	let provider = sysinfo.MockSysInfoProvider.New(SampleSnapshot())
+	let probe = SampleMockProbe()
+
+	var colorModel = match InitModel(targets, OpsTheme.CyanEditorial(), 90, 26) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("InitModel failed: " + e.ToString())
+			return
+		}
+	}
+	colorModel = RefreshMetrics(colorModel, provider, 5000)
+	colorModel = RefreshProbes(colorModel, probe, 5000)
+
+	let blank = match tui.ScreenBuffer.New(90, 26) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Overview color snapshot
+	let cBuf = match tui.ScreenBuffer.New(90, 26) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	View(colorModel, cBuf)
+	let ovText = BufferText(cBuf)
+	t.Assert(ContainsStr(ovText, "OPS-TUI"))
+	t.Assert(ContainsStr(ovText, "1:Overview"))
+	t.Assert(ContainsStr(ovText, "CPU & Load"))
+	t.Assert(ContainsStr(ovText, "Memory"))
+	t.Assert(ContainsStr(ovText, "prod-edge-01"))
+	t.Assert(ContainsStr(ovText, "1d 01h 01m 01s"))
+	t.Assert(ContainsStr(ovText, "UP 1  WARN 1  DOWN 1"))
+	t.Assert(ContainsStr(ovText, "╭"))
+	let ovAnsi = cBuf.DiffAnsi(blank, false)
+	// Lin Cyan Editorial primary #0EA5E9 => 14;165;233, accent #06B6D4 => 6;182;212
+	t.Assert(ContainsStr(ovAnsi, "14;165;233m"))
+	t.Assert(ContainsStr(ovAnsi, "6;182;212m"))
+
+	// Endpoints snapshot
+	let epModel = Update(colorModel, .SelectTab(.Endpoints))
+	let epBuf = match tui.ScreenBuffer.New(90, 26) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	View(epModel, epBuf)
+	let epText = BufferText(epBuf)
+	t.Assert(ContainsStr(epText, "Service"))
+	t.Assert(ContainsStr(epText, "Status"))
+	t.Assert(ContainsStr(epText, "api"))
+	t.Assert(ContainsStr(epText, "200"))
+	t.Assert(ContainsStr(epText, "302"))
+	t.Assert(ContainsStr(epText, "503"))
+	// Control escape inside probe detail must be sanitized.
+	t.Assert(ContainsStr(epText, "Err^["))
+	t.Assert(!ContainsStr(epText, "\x1B[31m"))
+
+	// Logs snapshot
+	colorModel.logs.Push(6000, .Warn, "ops\x07", "中文日志\x1B]52;c;bad\x07")
+	let logModel = Update(colorModel, .SelectTab(.Logs))
+	let logBuf = match tui.ScreenBuffer.New(90, 26) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	View(logModel, logBuf)
+	let logText = BufferText(logBuf)
+	t.Assert(ContainsStr(logText, "Logs ("))
+	t.Assert(ContainsStr(logText, "[INFO ] sysinfo:"))
+	t.Assert(ContainsStr(logText, "[WARN ]"))
+	t.Assert(ContainsStr(logText, "中文日志"))
+	t.Assert(ContainsStr(logText, "^["))
+	t.Assert(!ContainsStr(logText, "\x1B]52"))
+
+	// NO_COLOR snapshots across all 3 tabs must emit zero SGR color sequences (`;2;` / `[38;` / `[48;` / `[1m`).
+	let ncModel = Model{
+		activeTab: .Overview
+		snapshot: colorModel.snapshot
+		probeState: colorModel.probeState
+		logs: colorModel.logs
+		theme: OpsTheme.ForNoColor(true)
+		width: 90
+		height: 26
+		refreshCount: colorModel.refreshCount
+		lastRefreshMs: colorModel.lastRefreshMs
+	}
+	let tabs = [Tab.Overview, Tab.Endpoints, Tab.Logs]
+	var ti: I64 = 0
+	for ti < tabs.Len() {
+		let curModel = Update(ncModel, .SelectTab(tabs[ti]))
+		let ncBuf = match tui.ScreenBuffer.New(90, 26) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		View(curModel, ncBuf)
+		let ncAnsi = ncBuf.DiffAnsi(blank, true)
+		t.Assert(!ContainsStr(ncAnsi, "\x1B[38;"))
+		t.Assert(!ContainsStr(ncAnsi, "\x1B[48;"))
+		t.Assert(!ContainsStr(ncAnsi, "\x1B[1m"))
+		t.Assert(ContainsStr(BufferText(ncBuf), "NO_COLOR"))
+		ti += 1
+	}
+}
+
+@Test
+fun TestKeyboardNavigationViaParseInputEvents(t: ^testing.Test) {
+	var model = match InitModel(SampleTargets(), OpsTheme.CyanEditorial(), 80, 24) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	model.logs.Push(1000, .Info, "app", "line-0")
+	model.logs.Push(2000, .Info, "app", "line-1")
+	model.logs.Push(3000, .Info, "app", "line-2")
+
+	// 2 -> Endpoints, j/Down -> select 2, k/Up -> select 1
+	model = match HandleInputBytes(model, "2j\x1B[B".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(model.activeTab, Tab.Endpoints)
+	t.Equal(model.endpointSelected, 2)
+
+	// Extra Down clamps at max index (2)
+	model = match HandleInputBytes(model, "j".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(model.endpointSelected, 2)
+
+	model = match HandleInputBytes(model, "k\x1B[A".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(model.endpointSelected, 0)
+
+	// Tab -> Logs, BackTab -> Endpoints, 3 -> Logs, 1 -> Overview
+	model = match HandleInputBytes(model, "\t".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(model.activeTab, Tab.Logs)
+	model = match HandleInputBytes(model, "jjk".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(model.logSelected, 1)
+
+	model = match HandleInputBytes(model, "\x1B[Z".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(model.activeTab, Tab.Endpoints)
+
+	model = match HandleInputBytes(model, "31r".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(model.activeTab, Tab.Overview)
+	t.Equal(model.refreshCount, 1)
+
+	// Truncated escape sequence must not panic or corrupt state.
+	model = match HandleInputBytes(model, "\x1B[99".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!model.shouldQuit)
+
+	// q -> Quit
+	model = match HandleInputBytes(model, "q".Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(model.shouldQuit)
+}
+
+@Test
+fun TestMockTerminalHeadlessFrameDiff(t: ^testing.Test) {
+	let term = match tui.MockTerminal.New(80, 24) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let renderer = match tui.FrameRenderer.New(80, 24, false) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var model = match InitModel(SampleTargets(), OpsTheme.CyanEditorial(), 80, 24) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	model = RefreshMetrics(model, sysinfo.MockSysInfoProvider.New(SampleSnapshot()), 1000)
+
+	// Frame 1: full clear + initial draw.
+	let f1 = match RenderHeadlessFrame(model, renderer, term) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(f1.Len() > 0)
+	t.Equal(term.WriteCount(), 1)
+	t.Equal(term.FlushCount(), 1)
+
+	// Frame 2: zero-change frame MUST emit empty ANSI diff and skip WriteAnsi/Flush.
+	let f2 = match RenderHeadlessFrame(model, renderer, term) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(f2, "")
+	t.Equal(term.WriteCount(), 1)
+	t.Equal(term.FlushCount(), 1)
+
+	// Frame 3: switching tab produces minimal non-empty diff.
+	let nextModel = Update(model, .SelectTab(.Endpoints))
+	let f3 = match RenderHeadlessFrame(nextModel, renderer, term) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(f3.Len() > 0)
+	t.Equal(term.WriteCount(), 2)
+	t.Equal(term.FlushCount(), 2)
+}
+
+@Test
+fun TestValidateProbeUrlSecurityMatrix(t: ^testing.Test) {
+	let valid = ["http://127.0.0.1:8080/health", "https://api.example.com/v1/ready?deep=1", "http://[::1]:9090/metrics", "HTTPS://UPPER.EXAMPLE.COM/"]
+	var i: I64 = 0
+	for i < valid.Len() {
+		match ValidateProbeUrl(valid[i], 2048) {
+			.Ok(u) => t.Equal(u, valid[i])
+			.Err(e) => t.Fail("expected valid URL " + valid[i] + " got: " + e.ToString())
+		}
+		i += 1
+	}
+
+	let invalid = ["", "http://127.0.0.1:8080/a\r\nX-Inject: 1", "http://127.0.0.1:8080/a\nb", "http://127.0.0.1:8080/\0", "http://user:pass@example.com/health", "https://admin@example.com/", "file:///etc/passwd", "ftp://example.com/data", "javascript:alert(1)", "http://", "http:///nohost", "http://example.com:0/", "http://example.com:65536/", "http://example.com:abc/", "http://example.com\\@evil.com/", "http://example.com/has space"]
+	var j: I64 = 0
+	for j < invalid.Len() {
+		match ValidateProbeUrl(invalid[j], 2048) {
+			.Ok(u) => t.Fail("expected rejection for: " + u)
+			.Err(e) => t.Equal(e.kind, OpsErrorKind.InvalidUrl)
+		}
+		j += 1
+	}
+
+	// Exact limit vs limit + 1 boundary
+	let exact = "http://a.io/" + "x".Repeat(20)
+	match ValidateProbeUrl(exact, exact.Len()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact length should pass: " + e.ToString())
+	}
+	match ValidateProbeUrl(exact, exact.Len() - 1) {
+		.Ok(_) => t.Fail("limit - 1 must fail with LimitExceeded")
+		.Err(e) => t.Equal(e.kind, OpsErrorKind.LimitExceeded)
+	}
+}
+
+@Test
+fun TestLogRingBoundedEvictionAndSanitization(t: ^testing.Test) {
+	// Boundary rejections
+	match LogRing.New(0) {
+		.Ok(_) => t.Fail("capacity 0 must fail")
+		.Err(e) => t.Equal(e.kind, OpsErrorKind.InvalidConfig)
+	}
+	match LogRing.New(OpsLimits.Default().maxLogEntries + 1) {
+		.Ok(_) => t.Fail("capacity over maxLogEntries must fail")
+		.Err(e) => t.Equal(e.kind, OpsErrorKind.LimitExceeded)
+	}
+
+	let ring = match LogRing.New(3) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	ring.Push(1000, .Info, "s1", "first")
+	ring.Push(2000, .Warn, "s2", "second\x1B[31mred\x07")
+	ring.Push(3000, .Error, "s3", "third 中文")
+	t.Equal(ring.Len(), 3)
+	t.Equal(ring.DroppedCount(), 0)
+
+	ring.Push(4000, .Info, "s4", "fourth")
+	t.Equal(ring.Len(), 3)
+	t.Equal(ring.DroppedCount(), 1)
+
+	let snap = ring.Snapshot()
+	t.Equal(snap.Len(), 3)
+	t.Equal(snap[0].message, "second^[[31mred?")
+	t.Equal(snap[1].message, "third 中文")
+	t.Equal(snap[2].message, "fourth")
+	t.Assert(!ContainsStr(snap[0].message, "\x1B"))
+	t.Assert(!ContainsStr(snap[0].message, "\x07"))
+
+	let lines = ring.FormatLines()
+	t.Equal(lines.Len(), 3)
+	t.Assert(ContainsStr(lines[0], "00:00:02 [WARN ] s2:"))
+	t.Assert(ContainsStr(lines[1], "00:00:03 [ERROR] s3:"))
+
+	ring.Clear()
+	t.Equal(ring.Len(), 0)
+	t.Equal(ring.DroppedCount(), 0)
+}
+
+@Test
+fun TestNativeSysInfoProviderSmoke(t: ^testing.Test) {
+	let provider = sysinfo.NativeSysInfoProvider.New()
+	let snap = provider.Collect()
+	t.Assert(snap.host.os.Len() > 0)
+	t.Assert(snap.host.arch.Len() > 0)
+	var model = match InitModel([], OpsTheme.CyanEditorial(), 80, 24) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	model = RefreshMetrics(model, provider, 1234)
+	t.Equal(model.refreshCount, 1)
+	t.Equal(model.logs.Len(), 1)
+}
+
+@Test
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun TestGroveHttpProbeNoRedirectLoopback(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = match listener.LocalAddr() {
+		.Ok(a) => a.port as I64
+		.Err(e) => {
+			listener.Close()
+			t.Fail("LocalAddr failed: " + e.ToString())
+			return
+		}
+	}
+	let baseUrl = "http://127.0.0.1:" + port.ToString()
+	let srv = spawn {
+		var l = listener
+		var handled: I64 = 0
+		for handled < 2 {
+			var stream = match l.Accept() {
+				.Ok(s) => s
+				.Err(_) => break
+			}
+			let reqBuf = List[U8].WithCapacity(1024)
+			_ = stream.Read(reqBuf, 1024)
+			let req = String.FromBytes(reqBuf.AsSlice())
+			let resp = if ContainsStr(req, "GET /redirect ") { "HTTP/1.1 302 Found\r\nLocation: " + baseUrl + "/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok" }
+			let out = resp.Bytes()
+			var sent: I64 = 0
+			for sent < out.Len() {
+				match stream.Write(out[sent..out.Len()]) {
+					.Ok(n) => {
+						if n <= 0 { break }
+						sent += n
+					}
+					.Err(_) => break
+				}
+			}
+			stream.Close()
+			handled += 1
+		}
+		true
+	}
+	defer {
+		listener.Close()
+		_ = srv.Join()
+	}
+
+	let probe = match GroveHttpProbe.New() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("GroveHttpProbe.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer probe.Close()
+
+	let rOk = probe.Probe(EndpointTarget{ name: "ok"; url: baseUrl + "/ok" }, 1000)
+	if rOk.health != ProbeHealth.Healthy {
+		t.Fail("expected ok Healthy, got status=" + rOk.statusCode.ToString() + " detail=" + rOk.detail)
+		return
+	}
+	t.Equal(rOk.statusCode, 200)
+
+	// followRedirects is false, so 302 must NOT follow to /ok (stays 302 / Degraded).
+	let rRedir = probe.Probe(EndpointTarget{ name: "redir"; url: baseUrl + "/redirect" }, 1000)
+	if rRedir.health != ProbeHealth.Degraded {
+		t.Fail("expected redir Degraded, got status=" + rRedir.statusCode.ToString() + " detail=" + rRedir.detail)
+		return
+	}
+	t.Equal(rRedir.statusCode, 302)
+}

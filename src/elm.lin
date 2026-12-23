@@ -1,0 +1,449 @@
+//! Elm architecture (`Model`, `Msg`, `Update`, `View`) for the `ops-tui` dashboard.
+
+import std.strings
+import sysinfo
+import tui
+
+/// Messages driving state transitions in the Elm update loop.
+pub enum Msg {
+	SelectTab(Tab)
+	NextTab
+	PrevTab
+	ScrollUp
+	ScrollDown
+	Refresh
+	Quit
+	Resize(I64, I64)
+	NoOp
+}
+
+/// Complete dashboard UI and telemetry state.
+pub struct Model {
+	pub activeTab: Tab = .Overview
+	pub snapshot: sysinfo.SystemSnapshot
+	pub probeState: ProbeState
+	pub logs: LogRing
+	pub endpointSelected: I64 = 0
+	pub endpointOffset: I64 = 0
+	pub logSelected: I64 = 0
+	pub logOffset: I64 = 0
+	pub theme: OpsTheme
+	pub width: I64 = 80
+	pub height: I64 = 24
+	pub refreshCount: I64 = 0
+	pub lastRefreshMs: I64 = 0
+	pub shouldQuit: Bool = false
+}
+
+/// Initializes a dashboard `Model` using default `OpsLimits`.
+pub fun InitModel(targets: List[EndpointTarget], theme: OpsTheme, width: I64, height: I64) -> Model ! OpsError {
+	InitModelWithLimits(targets, theme, width, height, OpsLimits.Default())
+}
+
+/// Initializes a dashboard `Model` enforcing `limits` and screen dimensions.
+pub fun InitModelWithLimits(targets: List[EndpointTarget], theme: OpsTheme, width: I64, height: I64, limits: OpsLimits) -> Model ! OpsError {
+	if width <= 0 || height <= 0 {
+		return .Err(OpsError.New(.InvalidConfig, "viewport width and height must be positive"))
+	}
+	let probeState = match ProbeState.NewWithLimits(targets, limits) {
+		.Ok(p) => p
+		.Err(e) => return .Err(e)
+	}
+	let logs = match LogRing.NewWithLimits(limits.maxLogEntries, limits) {
+		.Ok(l) => l
+		.Err(e) => return .Err(e)
+	}
+	.Ok(Model{
+		activeTab: .Overview
+		snapshot: sysinfo.SystemSnapshot.Empty()
+		probeState: probeState
+		logs: logs
+		endpointSelected: 0
+		endpointOffset: 0
+		logSelected: 0
+		logOffset: 0
+		theme: theme
+		width: width
+		height: height
+		refreshCount: 0
+		lastRefreshMs: 0
+		shouldQuit: false
+	})
+}
+
+/// Maps a decoded `tui.InputEvent` into an Elm `Msg`.
+pub fun MapInputEventToMsg(ev: tui.InputEvent) -> Msg {
+	match ev {
+		.Key(ke) => match ke.code {
+			.Char(ch) => {
+				if ke.ctrl && ch == "c" { return .Quit }
+				if ch == "1" { return .SelectTab(.Overview) }
+				if ch == "2" { return .SelectTab(.Endpoints) }
+				if ch == "3" { return .SelectTab(.Logs) }
+				if ch == "j" { return .ScrollDown }
+				if ch == "k" { return .ScrollUp }
+				if ch == "r" { return .Refresh }
+				if ch == "q" { return .Quit }
+				.NoOp
+			}
+			.Tab => .NextTab
+			.BackTab => .PrevTab
+			.Up => .ScrollUp
+			.Down => .ScrollDown
+			_ => .NoOp
+		}
+		.Resize(w, h) => .Resize(w, h)
+		_ => .NoOp
+	}
+}
+
+/// Clamps selection index into `[0, max(0, count - 1)]`.
+@NoGC
+fun ClampIndex(idx: I64, count: I64) -> I64 {
+	if count <= 0 { return 0 }
+	if idx < 0 { return 0 }
+	if idx >= count { return count - 1 }
+	idx
+}
+
+/// Pure Elm state transition function.
+pub fun Update(model: Model, msg: Msg) -> Model {
+	var next = model
+	match msg {
+		.SelectTab(tab) => {
+			next.activeTab = tab
+		}
+		.NextTab => {
+			next.activeTab = model.activeTab.Next()
+		}
+		.PrevTab => {
+			next.activeTab = model.activeTab.Prev()
+		}
+		.ScrollUp => match model.activeTab {
+			.Endpoints => {
+				let cnt = model.probeState.Count()
+				next.endpointSelected = ClampIndex(model.endpointSelected - 1, cnt)
+			}
+			.Logs => {
+				let cnt = model.logs.Len()
+				next.logSelected = ClampIndex(model.logSelected - 1, cnt)
+			}
+			.Overview => {}
+		}
+		.ScrollDown => match model.activeTab {
+			.Endpoints => {
+				let cnt = model.probeState.Count()
+				next.endpointSelected = ClampIndex(model.endpointSelected + 1, cnt)
+			}
+			.Logs => {
+				let cnt = model.logs.Len()
+				next.logSelected = ClampIndex(model.logSelected + 1, cnt)
+			}
+			.Overview => {}
+		}
+		.Refresh => {
+			next.refreshCount = model.refreshCount + 1
+		}
+		.Quit => {
+			next.shouldQuit = true
+		}
+		.Resize(w, h) => {
+			if w > 0 && h > 0 {
+				next.width = w
+				next.height = h
+			}
+		}
+		.NoOp => {}
+	}
+	next
+}
+
+/// Parses raw terminal bytes with `tui.ParseInputEvents` and applies each message sequentially.
+pub fun HandleInputBytes(model: Model, raw: Slice[U8]) -> Model ! OpsError {
+	let events = match tui.ParseInputEvents(raw) {
+		.Ok(evts) => evts
+		.Err(e) => return .Err(OpsError.New(.RenderFailed, e.ToString()))
+	}
+	var cur = model
+	var i: I64 = 0
+	for i < events.Len() {
+		cur = Update(cur, MapInputEventToMsg(events[i]))
+		i += 1
+	}
+	.Ok(cur)
+}
+
+/// Collects a fresh `sysinfo.SystemSnapshot` and records a summary event into the log ring.
+pub fun RefreshMetrics[S](model: Model, provider: S, nowMs: I64) -> Model where S: sysinfo.SysInfoProvider {
+	var next = model
+	let snap = provider.Collect()
+	next.snapshot = snap
+	next.lastRefreshMs = nowMs
+	next.refreshCount = model.refreshCount + 1
+	let hostLabel = if snap.host.hostname.Len() > 0 { snap.host.hostname } else { snap.host.os }
+	let msg = "host=" + hostLabel + " cores=" + snap.cpu.logicalCores.ToString() + " load=" + FormatLoad(snap.cpu.loadAvg1m)
+	next.logs.Push(nowMs, .Info, "sysinfo", msg)
+	next.logSelected = ClampIndex(next.logs.Len() - 1, next.logs.Len())
+	next
+}
+
+/// Executes all endpoint probes outside the state lock (P8) and appends anomalies to the log ring.
+pub fun RefreshProbes[P](model: Model, probe: P, nowMs: I64) -> Model where P: EndpointProbe {
+	var next = model
+	let results = next.probeState.ProbeAll(probe, nowMs)
+	var i: I64 = 0
+	for i < results.Len() {
+		let r = results[i]
+		let lvl: LogLevel = match r.health {
+			.Healthy => .Info
+			.Degraded => .Warn
+			.Down => .Error
+			.Unknown => .Info
+		}
+		let detail = r.name + " " + r.health.Label().Trim() + " code=" + r.statusCode.ToString() + " " + r.latencyMs.ToString() + "ms"
+		next.logs.Push(nowMs, lvl, "probe", detail)
+		i += 1
+	}
+	next.lastRefreshMs = nowMs
+	next.logSelected = ClampIndex(next.logs.Len() - 1, next.logs.Len())
+	next
+}
+
+fun MakeBlock(title: String, theme: OpsTheme) -> tui.Block {
+	tui.Block{
+		title: title
+		borderStyle: .Rounded
+		style: theme.TextStyle()
+		borderCellStyle: theme.BorderStyle()
+		titleStyle: theme.TitleStyle()
+	}
+}
+
+fun RenderHeader(model: Model, buf: tui.ScreenBuffer, area: tui.Rect) {
+	if area.IsEmpty() { return }
+	let th = model.theme
+	let barBg = if th.noColor { tui.CellStyle{} } else { tui.CellStyle{ fg: th.text; bg: th.headerBg } }
+	buf.FillRect(area, tui.Cell{ ch: " "; style: barBg })
+
+	let brand = " OPS-TUI "
+	let brandStyle = if th.noColor { tui.CellStyle{ bold: true } } else { tui.CellStyle{ fg: th.primary; bg: th.headerBg; bold: true } }
+	buf.WriteText(area.x, area.y, brand, brandStyle, area.width)
+
+	let tabsX = area.x + 11
+	let tabsW = area.width - 11
+	if tabsW > 0 {
+		let tabStyle = if th.noColor { tui.CellStyle{} } else { tui.CellStyle{ fg: th.muted; bg: th.headerBg } }
+		let activeStyle = if th.noColor { tui.CellStyle{ bold: true; underline: true } } else { tui.CellStyle{
+			fg: th.accent
+			bg: th.headerBg
+			bold: true
+			underline: true
+		} }
+		let tabs = tui.Tabs{
+			titles: [Tab.Overview.Title(), Tab.Endpoints.Title(), Tab.Logs.Title()]
+			selected: model.activeTab.Index()
+			divider: " │ "
+			style: tabStyle
+			highlightStyle: activeStyle
+		}
+		tabs.Render(buf, tui.Rect{
+			x: tabsX
+			y: area.y
+			width: tabsW
+			height: 1
+		})
+	}
+}
+
+fun RenderFooter(model: Model, buf: tui.ScreenBuffer, area: tui.Rect) {
+	if area.IsEmpty() { return }
+	let th = model.theme
+	let st = if th.noColor { tui.CellStyle{} } else { tui.CellStyle{ fg: th.muted; bg: th.headerBg } }
+	buf.FillRect(area, tui.Cell{ ch: " "; style: st })
+	let modeTag = if th.noColor { "NO_COLOR" } else { th.name }
+	let line = " 1-3/Tab:view  j/k/Up/Down:scroll  r:refresh  q:quit │ refreshes=" + model.refreshCount.ToString() + " │ " + modeTag
+	buf.WriteText(area.x, area.y, line, st, area.width)
+}
+
+fun RenderGaugeCard(buf: tui.ScreenBuffer, area: tui.Rect, title: String, ratio: F64, label: String, summary: String, theme: OpsTheme) {
+	if area.IsEmpty() { return }
+	let blk = MakeBlock(title, theme)
+	blk.Render(buf, area)
+	let inner = blk.Inner(area)
+	if inner.IsEmpty() { return }
+	let clamped = ClampRatio(ratio)
+	let filledBg = if theme.noColor { .Default } else { theme.SeverityColor(clamped) }
+	let filledFg = if theme.noColor { .Default } else { tui.Color.Rgb(255u8, 255u8, 255u8) }
+	let emptyBg = if theme.noColor { .Default } else { theme.emptyBarBg }
+	let g = tui.Gauge{
+		ratio: clamped
+		label: label
+		filledStyle: tui.CellStyle{ fg: filledFg; bg: filledBg; bold: !theme.noColor }
+		emptyStyle: tui.CellStyle{ fg: theme.muted; bg: emptyBg }
+	}
+	g.Render(buf, tui.Rect{
+		x: inner.x
+		y: inner.y
+		width: inner.width
+		height: 1
+	})
+	if inner.height > 2 {
+		let p = tui.Paragraph{ text: summary; style: theme.TextStyle(); wrap: true }
+		p.Render(buf, tui.Rect{
+			x: inner.x
+			y: inner.y + 2
+			width: inner.width
+			height: inner.height - 2
+		})
+	}
+}
+
+fun RenderOverview(model: Model, buf: tui.ScreenBuffer, area: tui.Rect) {
+	let th = model.theme
+	let snap = model.snapshot
+	let rows = area.SplitVertical([1, 1])
+	let topCols = rows[0].SplitHorizontal([1, 1])
+	let botCols = rows[1].SplitHorizontal([1, 1])
+
+	let cpuRatio = if snap.cpu.logicalCores > 0 { ClampRatio(snap.cpu.loadAvg1m / snap.cpu.logicalCores as F64) } else { 0.0 }
+	let cpuLabel = if snap.cpu.logicalCores > 0 { "Load " + FormatLoad(snap.cpu.loadAvg1m) + " (" + FormatPercent(cpuRatio) + ")" } else { "Load n/a" }
+	let cpuText = "Cores: " + snap.cpu.logicalCores.ToString() + "\nModel: " + snap.cpu.modelName + "\nLoad 1/5/15: " + FormatLoad(snap.cpu.loadAvg1m) + " / " + FormatLoad(snap.cpu.loadAvg5m) + " / " + FormatLoad(snap.cpu.loadAvg15m)
+	RenderGaugeCard(buf, topCols[0], "CPU & Load", cpuRatio, cpuLabel, cpuText, th)
+
+	let memRatio = if snap.memory.totalBytes > 0 { ClampRatio(snap.memory.usedBytes as F64 / snap.memory.totalBytes as F64) } else { 0.0 }
+	let memLabel = if snap.memory.totalBytes > 0 { FormatBytes(snap.memory.usedBytes) + " / " + FormatBytes(snap.memory.totalBytes) + " (" + FormatPercent(memRatio) + ")" } else { "Mem n/a" }
+	let memText = "Available: " + FormatBytes(snap.memory.availableBytes) + "\nSwap Total: " + FormatBytes(snap.memory.swapTotalBytes) + "\nSwap Free:  " + FormatBytes(snap.memory.swapFreeBytes)
+	RenderGaugeCard(buf, topCols[1], "Memory", memRatio, memLabel, memText, th)
+
+	let hostText = "Hostname: " + snap.host.hostname + "\nPlatform: " + snap.host.os + "/" + snap.host.arch + "\nUptime:   " + FormatUptime(snap.host.uptimeSec)
+	let hostCard = tui.Paragraph{
+		text: hostText
+		style: th.TextStyle()
+		wrap: true
+		block: .Some(MakeBlock("Host & Uptime", th))
+	}
+	hostCard.Render(buf, botCols[0])
+
+	let results = model.probeState.Results()
+	var upCnt: I64 = 0
+	var warnCnt: I64 = 0
+	var downCnt: I64 = 0
+	var i: I64 = 0
+	for i < results.Len() {
+		match results[i].health {
+			.Healthy => {
+				upCnt += 1
+			}
+			.Degraded => {
+				warnCnt += 1
+			}
+			.Down => {
+				downCnt += 1
+			}
+			.Unknown => {}
+		}
+		i += 1
+	}
+	let procText = "Process: " + snap.process.name + " (PID " + snap.process.pid.ToString() + ")\nRSS: " + FormatBytes(snap.process.rssBytes) + "  Threads: " + snap.process.threads.ToString() + "\nEndpoints: UP " + upCnt.ToString() + "  WARN " + warnCnt.ToString() + "  DOWN " + downCnt.ToString() + "\nLogs: " + model.logs.Len().ToString() + "/" + model.logs.Capacity().ToString()
+	let procCard = tui.Paragraph{
+		text: procText
+		style: th.TextStyle()
+		wrap: true
+		block: .Some(MakeBlock("Process & Health", th))
+	}
+	procCard.Render(buf, botCols[1])
+}
+
+fun RenderEndpoints(model: Model, buf: tui.ScreenBuffer, area: tui.Rect) {
+	let th = model.theme
+	let results = model.probeState.Results()
+	let rows = List[List[String]].WithCapacity(results.Len())
+	var i: I64 = 0
+	for i < results.Len() {
+		let r = results[i]
+		let codeStr = if r.statusCode > 0 { r.statusCode.ToString() } else { "-" }
+		let latStr = if r.checkedAtMs > 0 { r.latencyMs.ToString() + "ms" } else { "-" }
+		let targetInfo = if r.detail.Len() > 0 { r.detail + " (" + r.url + ")" } else { r.url }
+		rows.Push([r.name, r.health.Label(), codeStr, latStr, targetInfo])
+		i += 1
+	}
+	let sel: ?I64 = if results.Len() > 0 { .Some(ClampIndex(model.endpointSelected, results.Len())) } else { .None }
+	let title = "Endpoints (" + results.Len().ToString() + ")"
+	let tbl = tui.TableWidget{
+		headers: ["Service", "Status", "Code", "Latency", "Detail / URL"]
+		rows: rows
+		widths: [2, 1, 1, 1, 5]
+		selected: sel
+		offset: model.endpointOffset
+		columnSpacing: 1
+		headerStyle: th.HeaderStyle()
+		rowStyle: th.TextStyle()
+		zebraStyle: th.ZebraStyle()
+		highlightStyle: th.HighlightStyle()
+		block: .Some(MakeBlock(title, th))
+	}
+	tbl.Render(buf, area)
+}
+
+fun RenderLogs(model: Model, buf: tui.ScreenBuffer, area: tui.Rect) {
+	let th = model.theme
+	let lines = model.logs.FormatLines()
+	let sel: ?I64 = if lines.Len() > 0 { .Some(ClampIndex(model.logSelected, lines.Len())) } else { .None }
+	let title = "Logs (" + lines.Len().ToString() + "/" + model.logs.Capacity().ToString() + ", dropped=" + model.logs.DroppedCount().ToString() + ")"
+	let list = tui.ListWidget{
+		items: lines
+		selected: sel
+		offset: model.logOffset
+		style: th.TextStyle()
+		highlightStyle: th.HighlightStyle()
+		highlightSymbol: "> "
+		block: .Some(MakeBlock(title, th))
+	}
+	list.Render(buf, area)
+}
+
+/// Renders the current Elm `Model` onto `buf`.
+pub fun View(model: Model, buf: tui.ScreenBuffer) {
+	let w = buf.Width()
+	let h = buf.Height()
+	if w <= 0 || h <= 0 { return }
+	let headerArea = tui.Rect{
+		x: 0
+		y: 0
+		width: w
+		height: 1
+	}
+	RenderHeader(model, buf, headerArea)
+
+	if h >= 3 {
+		let bodyArea = tui.Rect{
+			x: 0
+			y: 1
+			width: w
+			height: h - 2
+		}
+		match model.activeTab {
+			.Overview => RenderOverview(model, buf, bodyArea)
+			.Endpoints => RenderEndpoints(model, buf, bodyArea)
+			.Logs => RenderLogs(model, buf, bodyArea)
+		}
+	}
+	if h >= 2 {
+		let footerArea = tui.Rect{
+			x: 0
+			y: h - 1
+			width: w
+			height: 1
+		}
+		RenderFooter(model, buf, footerArea)
+	}
+}
+
+/// Renders one headless frame into `renderer` and presents the ANSI delta to `term`.
+pub fun RenderHeadlessFrame[T](model: Model, renderer: tui.FrameRenderer, term: T) -> String ! OpsError where T: tui.Terminal {
+	View(model, renderer.Buffer())
+	match renderer.Present(term) {
+		.Ok(diff) => .Ok(diff)
+		.Err(e) => .Err(OpsError.New(.RenderFailed, e.ToString()))
+	}
+}

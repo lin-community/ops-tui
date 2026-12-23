@@ -1,0 +1,401 @@
+//! Safe endpoint URL validation, injectable probe trait, and lock-free `ProbeState`.
+
+import tui
+
+/// Target HTTP/HTTPS service monitored on the Endpoints tab.
+pub struct EndpointTarget {
+	pub name: String
+	pub url: String
+}
+
+/// Aggregated endpoint availability state.
+pub enum ProbeHealth {
+	Unknown
+	Healthy
+	Degraded
+	Down
+}
+
+def ProbeHealth: Eq {
+	@NoGC
+	pub fun Eq(self, other: ProbeHealth) -> Bool {
+		match self {
+			.Unknown => match other {
+				.Unknown => true
+				_ => false
+			}
+			.Healthy => match other {
+				.Healthy => true
+				_ => false
+			}
+			.Degraded => match other {
+				.Degraded => true
+				_ => false
+			}
+			.Down => match other {
+				.Down => true
+				_ => false
+			}
+		}
+	}
+}
+
+def ProbeHealth {
+	/// Compact uppercase label for table cells.
+	pub fun Label(self) -> String {
+		match self {
+			.Unknown => "PEND"
+			.Healthy => "UP  "
+			.Degraded => "WARN"
+			.Down => "DOWN"
+		}
+	}
+}
+
+/// Result of one endpoint health check.
+pub struct ProbeResult {
+	pub name: String
+	pub url: String
+	pub health: ProbeHealth
+	pub statusCode: I64
+	pub latencyMs: I64
+	pub checkedAtMs: I64
+	pub detail: String
+}
+
+def ProbeResult {
+	/// Initial pending placeholder result for an unprobed target.
+	pub fun Pending(target: EndpointTarget) -> ProbeResult {
+		ProbeResult{
+			name: tui.SanitizeText(target.name)
+			url: tui.SanitizeText(target.url)
+			health: .Unknown
+			statusCode: 0
+			latencyMs: 0
+			checkedAtMs: 0
+			detail: "pending"
+		}
+	}
+}
+
+/// ASCII lowercase helper avoiding locale or GC-heavy allocations on short scheme checks.
+@NoGC
+fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { return b + 32u8 }
+	b
+}
+
+/// Validates an HTTP/HTTPS probe URL strictly:
+/// - rejects empty or oversized URLs (`> maxLen`)
+/// - rejects CRLF, NUL, C0/DEL control bytes, and spaces/tabs
+/// - allows only `http://` or `https://`
+/// - rejects userinfo (`@`) and backslashes (`\`) in authority
+/// - validates optional `:port` is digits in `1..65535`
+pub fun ValidateProbeUrl(rawUrl: String, maxLen: I64) -> String ! OpsError {
+	if maxLen <= 0 {
+		return .Err(OpsError.New(.InvalidConfig, "maxUrlBytes must be positive"))
+	}
+	let bytes = rawUrl.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return .Err(OpsError.New(.InvalidUrl, "probe URL must not be empty"))
+	}
+	if n > maxLen {
+		return .Err(OpsError.New(.LimitExceeded, "probe URL exceeds maxUrlBytes"))
+	}
+
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			return .Err(OpsError.New(.InvalidUrl, "probe URL contains control byte or whitespace"))
+		}
+		i += 1
+	}
+
+	var authStart: I64 = -1
+	if n >= 7 && AsciiLowerByte(bytes[0]) == b'h' && AsciiLowerByte(bytes[1]) == b't' && AsciiLowerByte(bytes[2]) == b't' && AsciiLowerByte(bytes[3]) == b'p' && bytes[4] == b':' && bytes[5] == b'/' && bytes[6] == b'/' {
+		authStart = 7
+	} else if n >= 8 && AsciiLowerByte(bytes[0]) == b'h' && AsciiLowerByte(bytes[1]) == b't' && AsciiLowerByte(bytes[2]) == b't' && AsciiLowerByte(bytes[3]) == b'p' && AsciiLowerByte(bytes[4]) == b's' && bytes[5] == b':' && bytes[6] == b'/' && bytes[7] == b'/' {
+		authStart = 8
+	} else {
+		return .Err(OpsError.New(.InvalidUrl, "probe URL must use http:// or https://"))
+	}
+
+	var authEnd = authStart
+	for authEnd < n {
+		let b = bytes[authEnd]
+		if b == b'/' || b == b'?' || b == b'#' { break }
+		if b == b'@' {
+			return .Err(OpsError.New(.InvalidUrl, "probe URL must not contain userinfo"))
+		}
+		if b == b'\\' {
+			return .Err(OpsError.New(.InvalidUrl, "probe URL authority must not contain backslash"))
+		}
+		authEnd += 1
+	}
+	if authEnd == authStart {
+		return .Err(OpsError.New(.InvalidUrl, "probe URL must include a host"))
+	}
+
+	// Parse host[:port] supporting bracketed IPv6 literals.
+	var hostEnd = authEnd
+	var portStart: I64 = -1
+	if bytes[authStart] == b'[' {
+		var closeIdx: I64 = -1
+		var k = authStart + 1
+		for k < authEnd {
+			if bytes[k] == b']' {
+				closeIdx = k
+				break
+			}
+			k += 1
+		}
+		if closeIdx <= authStart + 1 {
+			return .Err(OpsError.New(.InvalidUrl, "probe URL has malformed IPv6 host"))
+		}
+		hostEnd = closeIdx + 1
+		if hostEnd < authEnd {
+			if bytes[hostEnd] != b':' {
+				return .Err(OpsError.New(.InvalidUrl, "probe URL has unexpected bytes after IPv6 host"))
+			}
+			portStart = hostEnd + 1
+		}
+	} else {
+		var k = authStart
+		for k < authEnd {
+			if bytes[k] == b':' {
+				hostEnd = k
+				portStart = k + 1
+				break
+			}
+			k += 1
+		}
+		if hostEnd == authStart {
+			return .Err(OpsError.New(.InvalidUrl, "probe URL must include a host"))
+		}
+	}
+
+	if portStart >= 0 {
+		if portStart >= authEnd {
+			return .Err(OpsError.New(.InvalidUrl, "probe URL port must not be empty"))
+		}
+		var portVal: I64 = 0
+		var p = portStart
+		for p < authEnd {
+			let d = bytes[p]
+			if d < b'0' || d > b'9' {
+				return .Err(OpsError.New(.InvalidUrl, "probe URL port must be numeric"))
+			}
+			portVal = portVal * 10 + (d - b'0') as I64
+			if portVal > 65535 {
+				return .Err(OpsError.New(.InvalidUrl, "probe URL port out of range"))
+			}
+			p += 1
+		}
+		if portVal <= 0 {
+			return .Err(OpsError.New(.InvalidUrl, "probe URL port must be in 1..65535"))
+		}
+	}
+
+	.Ok(rawUrl)
+}
+
+/// Abstract endpoint probe implementation (real HTTP client or deterministic CI mock).
+pub trait EndpointProbe {
+	fun Probe(self, target: EndpointTarget, nowMs: I64) -> ProbeResult
+}
+
+/// Deterministic mock probe returning preconfigured responses by endpoint name.
+pub struct MockProbe {
+	responses: Map[String, ProbeResult]
+	maxUrlBytes: I64
+}
+
+def MockProbe {
+	/// Builds a `MockProbe` backed by an immutable snapshot of `responses`.
+	pub fun New(responses: Map[String, ProbeResult]) -> MockProbe {
+		MockProbe{ responses: responses; maxUrlBytes: OpsLimits.Default().maxUrlBytes }
+	}
+}
+
+def MockProbe: EndpointProbe {
+	pub fun Probe(self, target: EndpointTarget, nowMs: I64) -> ProbeResult {
+		match ValidateProbeUrl(target.url, self.maxUrlBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				return ProbeResult{
+					name: tui.SanitizeText(target.name)
+					url: tui.SanitizeText(target.url)
+					health: .Down
+					statusCode: 0
+					latencyMs: 0
+					checkedAtMs: nowMs
+					detail: tui.SanitizeText(e.message)
+				}
+			}
+		}
+		match self.responses.Get(target.name) {
+			.Some(preset) => {
+				ProbeResult{
+					name: tui.SanitizeText(target.name)
+					url: tui.SanitizeText(target.url)
+					health: preset.health
+					statusCode: preset.statusCode
+					latencyMs: preset.latencyMs
+					checkedAtMs: nowMs
+					detail: tui.SanitizeText(preset.detail)
+				}
+			}
+			.None => {
+				ProbeResult{
+					name: tui.SanitizeText(target.name)
+					url: tui.SanitizeText(target.url)
+					health: .Down
+					statusCode: 0
+					latencyMs: 0
+					checkedAtMs: nowMs
+					detail: "no mock response"
+				}
+			}
+		}
+	}
+}
+
+struct ProbeStateInner {
+	targets: List[EndpointTarget]
+	results: List[ProbeResult]
+}
+
+/// Concurrency-safe probe target registry and latest status table.
+///
+/// External probe callbacks run **outside** the internal semaphore lock (P8).
+pub struct ProbeState {
+	inner: ^ProbeStateInner
+	lock: Channel[Bool]
+}
+
+def ProbeState {
+	/// Initializes `ProbeState` with default `OpsLimits`.
+	pub fun New(targets: List[EndpointTarget]) -> ProbeState ! OpsError {
+		ProbeState.NewWithLimits(targets, OpsLimits.Default())
+	}
+
+	/// Initializes `ProbeState` after validating target count and URLs against `limits`.
+	pub fun NewWithLimits(targets: List[EndpointTarget], limits: OpsLimits) -> ProbeState ! OpsError {
+		if limits.maxEndpoints <= 0 {
+			return .Err(OpsError.New(.InvalidConfig, "maxEndpoints must be positive"))
+		}
+		if targets.Len() > limits.maxEndpoints {
+			return .Err(OpsError.New(.LimitExceeded, "endpoint count exceeds maxEndpoints"))
+		}
+		let cleanTargets = List[EndpointTarget].WithCapacity(targets.Len())
+		let initialResults = List[ProbeResult].WithCapacity(targets.Len())
+		var i: I64 = 0
+		for i < targets.Len() {
+			let t = targets[i]
+			match ValidateProbeUrl(t.url, limits.maxUrlBytes) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+			let safeTarget = EndpointTarget{ name: tui.SanitizeText(t.name); url: t.url }
+			cleanTargets.Push(safeTarget)
+			initialResults.Push(ProbeResult.Pending(safeTarget))
+			i += 1
+		}
+		let st = box ProbeStateInner{ targets: cleanTargets; results: initialResults }
+		.Ok(ProbeState{ inner: st; lock: OpsNewLock() })
+	}
+
+	/// Number of configured endpoint targets.
+	pub fun Count(self) -> I64 {
+		OpsAcquireLock(self.lock)
+		let st = self.inner
+		let n = (*st).targets.Len()
+		OpsReleaseLock(self.lock)
+		n
+	}
+
+	/// Returns a copy of configured endpoint targets.
+	pub fun Targets(self) -> List[EndpointTarget] {
+		OpsAcquireLock(self.lock)
+		let st = self.inner
+		let n = (*st).targets.Len()
+		let out = List[EndpointTarget].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			out.Push((*st).targets[i])
+			i += 1
+		}
+		OpsReleaseLock(self.lock)
+		out
+	}
+
+	/// Returns a copy of the latest probe results.
+	pub fun Results(self) -> List[ProbeResult] {
+		OpsAcquireLock(self.lock)
+		let st = self.inner
+		let n = (*st).results.Len()
+		let out = List[ProbeResult].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			out.Push((*st).results[i])
+			i += 1
+		}
+		OpsReleaseLock(self.lock)
+		out
+	}
+
+	/// Updates the stored result for the matching target name (if present).
+	pub fun RecordResult(self, res: ProbeResult) {
+		let safe = ProbeResult{
+			name: tui.SanitizeText(res.name)
+			url: tui.SanitizeText(res.url)
+			health: res.health
+			statusCode: res.statusCode
+			latencyMs: res.latencyMs
+			checkedAtMs: res.checkedAtMs
+			detail: tui.SanitizeText(res.detail)
+		}
+		OpsAcquireLock(self.lock)
+		let st = self.inner
+		var i: I64 = 0
+		for i < (*st).results.Len() {
+			if (*st).results[i].name == safe.name {
+				(*st).results.Set(i, safe)
+				break
+			}
+			i += 1
+		}
+		OpsReleaseLock(self.lock)
+	}
+
+	/// Probes every target using `probe`, executing all probe calls outside the lock (P8).
+	pub fun ProbeAll[P](self, probe: P, nowMs: I64) -> List[ProbeResult] where P: EndpointProbe {
+		let snapshotTargets = self.Targets()
+		let fresh = List[ProbeResult].WithCapacity(snapshotTargets.Len())
+		var i: I64 = 0
+		for i < snapshotTargets.Len() {
+			let res = probe.Probe(snapshotTargets[i], nowMs)
+			fresh.Push(ProbeResult{
+				name: tui.SanitizeText(res.name)
+				url: tui.SanitizeText(res.url)
+				health: res.health
+				statusCode: res.statusCode
+				latencyMs: res.latencyMs
+				checkedAtMs: res.checkedAtMs
+				detail: tui.SanitizeText(res.detail)
+			})
+			i += 1
+		}
+		OpsAcquireLock(self.lock)
+		let st = self.inner
+		var j: I64 = 0
+		for j < fresh.Len() && j < (*st).results.Len() {
+			(*st).results.Set(j, fresh[j])
+			j += 1
+		}
+		OpsReleaseLock(self.lock)
+		fresh
+	}
+}

@@ -1,0 +1,225 @@
+//! Bounded, concurrency-safe event log ring buffer with control-character sanitization.
+
+import tui
+
+/// Severity level for dashboard event log entries.
+pub enum LogLevel {
+	Info
+	Warn
+	Error
+}
+
+def LogLevel: Eq {
+	@NoGC
+	pub fun Eq(self, other: LogLevel) -> Bool {
+		match self {
+			.Info => match other {
+				.Info => true
+				_ => false
+			}
+			.Warn => match other {
+				.Warn => true
+				_ => false
+			}
+			.Error => match other {
+				.Error => true
+				_ => false
+			}
+		}
+	}
+}
+
+def LogLevel {
+	/// Fixed 5-character aligned badge following `21b` terminal guidelines.
+	pub fun Badge(self) -> String {
+		match self {
+			.Info => "INFO "
+			.Warn => "WARN "
+			.Error => "ERROR"
+		}
+	}
+}
+
+/// Immutable sanitized event log record.
+pub struct LogEntry {
+	pub seq: I64
+	pub timestampMs: I64
+	pub level: LogLevel
+	pub source: String
+	pub message: String
+}
+
+struct LogRingState {
+	capacity: I64
+	maxMessageBytes: I64
+	entries: List[LogEntry]
+	head: I64
+	count: I64
+	nextSeq: I64
+	dropped: I64
+}
+
+/// Bounded ring buffer safe for concurrent pushes and snapshot reads.
+pub struct LogRing {
+	state: ^LogRingState
+	lock: Channel[Bool]
+}
+
+/// Formats an entry timestamp (milliseconds modulo 24h) as `HH:MM:SS`.
+fun FormatClockMs(tsMs: I64) -> String {
+	let safe = if tsMs < 0 { 0 } else { tsMs }
+	let totalSec = safe / 1000 % 86400
+	let hh = totalSec / 3600
+	let mm = totalSec % 3600 / 60
+	let ss = totalSec % 60
+	let hStr = if hh < 10 { "0" + hh.ToString() } else { hh.ToString() }
+	let mStr = if mm < 10 { "0" + mm.ToString() } else { mm.ToString() }
+	let sStr = if ss < 10 { "0" + ss.ToString() } else { ss.ToString() }
+	hStr + ":" + mStr + ":" + sStr
+}
+
+/// Sanitizes control chars and caps UTF-8 byte length of a log field without splitting code points.
+fun SanitizeLogField(raw: String, maxBytes: I64) -> String {
+	let clean = tui.SanitizeText(raw)
+	if maxBytes <= 0 { return "" }
+	let bytes = clean.Bytes()
+	if bytes.Len() <= maxBytes { return clean }
+	// Walk backward over UTF-8 continuation bytes (0b10xxxxxx) so output stays valid UTF-8.
+	var end = maxBytes
+	for end > 0 && bytes[end] & 0xC0u8 == 0x80u8 {
+		end -= 1
+	}
+	String.FromBytes(bytes[0..end])
+}
+
+def LogRing {
+	/// Allocates a bounded `LogRing` validated against default `OpsLimits`.
+	pub fun New(capacity: I64) -> LogRing ! OpsError {
+		LogRing.NewWithLimits(capacity, OpsLimits.Default())
+	}
+
+	/// Allocates a bounded `LogRing` enforcing `1 <= capacity <= limits.maxLogEntries`.
+	pub fun NewWithLimits(capacity: I64, limits: OpsLimits) -> LogRing ! OpsError {
+		if capacity <= 0 {
+			return .Err(OpsError.New(.InvalidConfig, "log ring capacity must be positive"))
+		}
+		if limits.maxLogEntries <= 0 {
+			return .Err(OpsError.New(.InvalidConfig, "maxLogEntries must be positive"))
+		}
+		if capacity > limits.maxLogEntries {
+			return .Err(OpsError.New(.LimitExceeded, "log ring capacity exceeds maxLogEntries"))
+		}
+		let entries = List[LogEntry].WithCapacity(capacity)
+		let st = box LogRingState{
+			capacity: capacity
+			maxMessageBytes: limits.maxMessageBytes
+			entries: entries
+			head: 0
+			count: 0
+			nextSeq: 1
+			dropped: 0
+		}
+		.Ok(LogRing{ state: st; lock: OpsNewLock() })
+	}
+
+	/// Maximum number of retained entries.
+	@NoGC
+	pub fun Capacity(self) -> I64 {
+		let st = self.state
+		(*st).capacity
+	}
+
+	/// Current number of retained entries.
+	pub fun Len(self) -> I64 {
+		OpsAcquireLock(self.lock)
+		let st = self.state
+		let n = (*st).count
+		OpsReleaseLock(self.lock)
+		n
+	}
+
+	/// Total number of oldest entries evicted since creation or last `Clear()`.
+	pub fun DroppedCount(self) -> I64 {
+		OpsAcquireLock(self.lock)
+		let st = self.state
+		let d = (*st).dropped
+		OpsReleaseLock(self.lock)
+		d
+	}
+
+	/// Appends a sanitized log entry, evicting the oldest entry when full.
+	pub fun Push(self, timestampMs: I64, level: LogLevel, source: String, message: String) {
+		let st = self.state
+		let maxBytes = (*st).maxMessageBytes
+		let cleanSrc = SanitizeLogField(source, 64)
+		let cleanMsg = SanitizeLogField(message, maxBytes)
+
+		OpsAcquireLock(self.lock)
+		let seq = (*st).nextSeq
+		(*st).nextSeq = seq + 1
+		let entry = LogEntry{
+			seq: seq
+			timestampMs: timestampMs
+			level: level
+			source: cleanSrc
+			message: cleanMsg
+		}
+		let cap = (*st).capacity
+		if (*st).count < cap {
+			let idx = ((*st).head + (*st).count) % cap
+			if (*st).entries.Len() < cap {
+				(*st).entries.Push(entry)
+			} else {
+				(*st).entries.Set(idx, entry)
+			}
+			(*st).count += 1
+		} else {
+			(*st).entries.Set((*st).head, entry)
+			(*st).head = ((*st).head + 1) % cap
+			(*st).dropped += 1
+		}
+		OpsReleaseLock(self.lock)
+	}
+
+	/// Returns all retained entries ordered oldest-to-newest.
+	pub fun Snapshot(self) -> List[LogEntry] {
+		OpsAcquireLock(self.lock)
+		let st = self.state
+		let n = (*st).count
+		let cap = (*st).capacity
+		let head = (*st).head
+		let out = List[LogEntry].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			out.Push((*st).entries[(head + i) % cap])
+			i += 1
+		}
+		OpsReleaseLock(self.lock)
+		out
+	}
+
+	/// Formats retained entries as single-line strings ready for `tui.ListWidget`.
+	pub fun FormatLines(self) -> List[String] {
+		let items = self.Snapshot()
+		let lines = List[String].WithCapacity(items.Len())
+		var i: I64 = 0
+		for i < items.Len() {
+			let e = items[i]
+			let ts = FormatClockMs(e.timestampMs)
+			lines.Push(ts + " [" + e.level.Badge() + "] " + e.source + ": " + e.message)
+			i += 1
+		}
+		lines
+	}
+
+	/// Removes all retained entries and resets the drop counter.
+	pub fun Clear(self) {
+		OpsAcquireLock(self.lock)
+		let st = self.state
+		(*st).head = 0
+		(*st).count = 0
+		(*st).dropped = 0
+		(*st).entries.Clear()
+		OpsReleaseLock(self.lock)
+	}
+}

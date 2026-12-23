@@ -1,0 +1,443 @@
+//! Zero-FFI full-screen operations terminal dashboard built on `tui`, `sysinfo`, and `grove.http`.
+
+import tui
+
+/// Package semantic version matching `lin.toml`.
+pub const VERSION: String = "0.1.0"
+
+/// Classification of `ops-tui` errors.
+pub enum OpsErrorKind {
+	InvalidUrl
+	InvalidConfig
+	LimitExceeded
+	ProbeFailed
+	RenderFailed
+}
+
+def OpsErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidUrl => "invalid_url"
+			.InvalidConfig => "invalid_config"
+			.LimitExceeded => "limit_exceeded"
+			.ProbeFailed => "probe_failed"
+			.RenderFailed => "render_failed"
+		}
+	}
+}
+
+def OpsErrorKind: Eq {
+	@NoGC
+	pub fun Eq(self, other: OpsErrorKind) -> Bool {
+		match self {
+			.InvalidUrl => match other {
+				.InvalidUrl => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.ProbeFailed => match other {
+				.ProbeFailed => true
+				_ => false
+			}
+			.RenderFailed => match other {
+				.RenderFailed => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Structured error returned by `ops-tui` constructors and helpers.
+pub struct OpsError {
+	pub kind: OpsErrorKind
+	pub message: String
+}
+
+def OpsError {
+	/// Constructs a new `OpsError`.
+	@NoGC
+	pub fun New(kind: OpsErrorKind, message: String) -> OpsError {
+		OpsError{ kind: kind; message: message }
+	}
+}
+
+def OpsError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Pre-allocation resource budgets for probe targets, HTTP responses, and log storage.
+pub struct OpsLimits {
+	pub maxEndpoints: I64 = 128
+	pub maxLogEntries: I64 = 256
+	pub maxUrlBytes: I64 = 2048
+	pub maxResponseBytes: I64 = 65536
+	pub maxHeaderBytes: I64 = 16384
+	pub probeTimeoutMs: I64 = 3000
+	pub maxMessageBytes: I64 = 512
+}
+
+def OpsLimits {
+	/// Returns default conservative budgets.
+	@NoGC
+	pub fun Default() -> OpsLimits {
+		OpsLimits{}
+	}
+}
+
+/// Active dashboard view tab.
+pub enum Tab {
+	Overview
+	Endpoints
+	Logs
+}
+
+def Tab: Eq {
+	@NoGC
+	pub fun Eq(self, other: Tab) -> Bool {
+		match self {
+			.Overview => match other {
+				.Overview => true
+				_ => false
+			}
+			.Endpoints => match other {
+				.Endpoints => true
+				_ => false
+			}
+			.Logs => match other {
+				.Logs => true
+				_ => false
+			}
+		}
+	}
+}
+
+def Tab {
+	/// Zero-based index of this tab (`0..2`).
+	@NoGC
+	pub fun Index(self) -> I64 {
+		match self {
+			.Overview => 0
+			.Endpoints => 1
+			.Logs => 2
+		}
+	}
+
+	/// Total number of dashboard tabs.
+	@NoGC
+	pub fun Count() -> I64 {
+		3
+	}
+
+	/// Converts a zero-based index (wrapped modulo 3) back into a `Tab`.
+	@NoGC
+	pub fun FromIndex(idx: I64) -> Tab {
+		var m = idx % 3
+		if m < 0 {
+			m += 3
+		}
+		match m {
+			0 => .Overview
+			1 => .Endpoints
+			_ => .Logs
+		}
+	}
+
+	/// Advances to the next tab (wrapping from `Logs` to `Overview`).
+	@NoGC
+	pub fun Next(self) -> Tab {
+		Tab.FromIndex(self.Index() + 1)
+	}
+
+	/// Moves to the previous tab (wrapping from `Overview` to `Logs`).
+	@NoGC
+	pub fun Prev(self) -> Tab {
+		Tab.FromIndex(self.Index() - 1)
+	}
+
+	/// Display title for the tab bar.
+	pub fun Title(self) -> String {
+		match self {
+			.Overview => "1:Overview"
+			.Endpoints => "2:Endpoints"
+			.Logs => "3:Logs"
+		}
+	}
+}
+
+/// Dashboard theme tokens following the Lin Cyan Editorial palette and `NO_COLOR`.
+pub struct OpsTheme {
+	pub name: String
+	pub primary: tui.Color
+	pub accent: tui.Color
+	pub success: tui.Color
+	pub warn: tui.Color
+	pub error: tui.Color
+	pub muted: tui.Color
+	pub text: tui.Color
+	pub border: tui.Color
+	pub surface: tui.Color
+	pub headerBg: tui.Color
+	pub zebraBg: tui.Color
+	pub emptyBarBg: tui.Color
+	pub noColor: Bool = false
+}
+
+def OpsTheme {
+	/// Default Lin Cyan Editorial theme (`#0EA5E9`, `#06B6D4`, `#10B981`, `#F59E0B`, `#F43F5E`).
+	pub fun CyanEditorial() -> OpsTheme {
+		OpsTheme{
+			name: "lin-cyan"
+			primary: tui.Color.Rgb(14u8, 165u8, 233u8)
+			accent: tui.Color.Rgb(6u8, 182u8, 212u8)
+			success: tui.Color.Rgb(16u8, 185u8, 129u8)
+			warn: tui.Color.Rgb(245u8, 158u8, 11u8)
+			error: tui.Color.Rgb(244u8, 63u8, 94u8)
+			muted: tui.Color.Rgb(100u8, 116u8, 139u8)
+			text: .Default
+			border: tui.Color.Rgb(100u8, 116u8, 139u8)
+			surface: .Default
+			headerBg: tui.Color.Rgb(15u8, 23u8, 42u8)
+			zebraBg: tui.Color.Rgb(17u8, 26u8, 44u8)
+			emptyBarBg: tui.Color.Rgb(30u8, 41u8, 59u8)
+			noColor: false
+		}
+	}
+
+	/// High-contrast `MidnightDark` preset from `tui.Theme.Dark()`.
+	pub fun MidnightDark() -> OpsTheme {
+		let base = tui.Theme.Dark()
+		OpsTheme{
+			name: base.name
+			primary: base.primary
+			accent: base.accent
+			success: base.success
+			warn: base.warn
+			error: base.error
+			muted: base.muted
+			text: base.text
+			border: base.border
+			surface: base.surface
+			headerBg: base.headerBg
+			zebraBg: base.zebraBg
+			emptyBarBg: tui.Color.Rgb(30u8, 41u8, 59u8)
+			noColor: false
+		}
+	}
+
+	/// Crisp `EditorialLight` preset from `tui.Theme.Light()`.
+	pub fun EditorialLight() -> OpsTheme {
+		let base = tui.Theme.Light()
+		OpsTheme{
+			name: base.name
+			primary: base.primary
+			accent: base.accent
+			success: base.success
+			warn: base.warn
+			error: base.error
+			muted: base.muted
+			text: base.text
+			border: base.border
+			surface: base.surface
+			headerBg: base.headerBg
+			zebraBg: base.zebraBg
+			emptyBarBg: tui.Color.Rgb(226u8, 232u8, 240u8)
+			noColor: false
+		}
+	}
+
+	/// Plain monochrome theme for `NO_COLOR` terminals.
+	pub fun NoColor() -> OpsTheme {
+		OpsTheme{
+			name: "no-color"
+			primary: .Default
+			accent: .Default
+			success: .Default
+			warn: .Default
+			error: .Default
+			muted: .Default
+			text: .Default
+			border: .Default
+			surface: .Default
+			headerBg: .Default
+			zebraBg: .Default
+			emptyBarBg: .Default
+			noColor: true
+		}
+	}
+
+	/// Selects `NoColor()` when `noColor` is `true`, otherwise `CyanEditorial()`.
+	pub fun ForNoColor(noColor: Bool) -> OpsTheme {
+		if noColor { return OpsTheme.NoColor() }
+		OpsTheme.CyanEditorial()
+	}
+
+	@NoGC
+	pub fun TitleStyle(self) -> tui.CellStyle {
+		if self.noColor { return tui.CellStyle{ bold: true } }
+		tui.CellStyle{ fg: self.primary; bold: true }
+	}
+
+	@NoGC
+	pub fun BorderStyle(self) -> tui.CellStyle {
+		if self.noColor { return tui.CellStyle{} }
+		tui.CellStyle{ fg: self.border }
+	}
+
+	@NoGC
+	pub fun TextStyle(self) -> tui.CellStyle {
+		if self.noColor { return tui.CellStyle{} }
+		tui.CellStyle{ fg: self.text; bg: self.surface }
+	}
+
+	@NoGC
+	pub fun MutedStyle(self) -> tui.CellStyle {
+		if self.noColor { return tui.CellStyle{} }
+		tui.CellStyle{ fg: self.muted; dim: true }
+	}
+
+	@NoGC
+	pub fun HeaderStyle(self) -> tui.CellStyle {
+		if self.noColor { return tui.CellStyle{ bold: true; underline: true } }
+		tui.CellStyle{ fg: self.accent; bg: self.headerBg; bold: true }
+	}
+
+	@NoGC
+	pub fun ZebraStyle(self) -> tui.CellStyle {
+		if self.noColor { return tui.CellStyle{} }
+		tui.CellStyle{ fg: self.text; bg: self.zebraBg }
+	}
+
+	@NoGC
+	pub fun HighlightStyle(self) -> tui.CellStyle {
+		if self.noColor { return tui.CellStyle{ bold: true; reverse: true } }
+		tui.CellStyle{ fg: tui.Color.Rgb(255u8, 255u8, 255u8); bg: self.primary; bold: true }
+	}
+
+	/// Picks a semantic status color matching load/utilization ratio (`[0.0, 1.0]`).
+	@NoGC
+	pub fun SeverityColor(self, ratio: F64) -> tui.Color {
+		if self.noColor { return .Default }
+		if ratio >= 0.85 { return self.error }
+		if ratio >= 0.65 { return self.warn }
+		self.success
+	}
+}
+
+/// Clamps a ratio into `[0.0, 1.0]`, returning `0.0` for NaN.
+@NoGC
+pub fun ClampRatio(val: F64) -> F64 {
+	if val != val { return 0.0 }
+	if val < 0.0 { return 0.0 }
+	if val > 1.0 { return 1.0 }
+	val
+}
+
+/// Formats a byte count into a compact human-readable binary unit string.
+pub fun FormatBytes(bytes: I64) -> String {
+	if bytes <= 0 { return "0 B" }
+	let kib: I64 = 1024
+	let mib: I64 = 1024 * 1024
+	let gib: I64 = 1024 * 1024 * 1024
+	if bytes >= gib {
+		let whole = bytes / gib
+		let frac = bytes % gib * 10 / gib
+		return whole.ToString() + "." + frac.ToString() + " GiB"
+	}
+	if bytes >= mib {
+		let whole = bytes / mib
+		let frac = bytes % mib * 10 / mib
+		return whole.ToString() + "." + frac.ToString() + " MiB"
+	}
+	if bytes >= kib {
+		let whole = bytes / kib
+		let frac = bytes % kib * 10 / kib
+		return whole.ToString() + "." + frac.ToString() + " KiB"
+	}
+	bytes.ToString() + " B"
+}
+
+/// Formats an uptime duration in seconds as `Xd HHh MMm SSs` or `HHh MMm SSs`.
+pub fun FormatUptime(seconds: I64) -> String {
+	let s = if seconds < 0 { 0 } else { seconds }
+	let days = s / 86400
+	let rem1 = s % 86400
+	let hours = rem1 / 3600
+	let rem2 = rem1 % 3600
+	let mins = rem2 / 60
+	let secs = rem2 % 60
+	let hh = if hours < 10 { "0" + hours.ToString() } else { hours.ToString() }
+	let mm = if mins < 10 { "0" + mins.ToString() } else { mins.ToString() }
+	let ss = if secs < 10 { "0" + secs.ToString() } else { secs.ToString() }
+	if days > 0 { return days.ToString() + "d " + hh + "h " + mm + "m " + ss + "s" }
+	hh + "h " + mm + "m " + ss + "s"
+}
+
+/// Formats a floating-point load average with two decimal digits.
+pub fun FormatLoad(val: F64) -> String {
+	if val != val || val <= 0.0 { return "0.00" }
+	let scaled = (val * 100.0 + 0.5) as I64
+	let whole = scaled / 100
+	let frac = scaled % 100
+	let fStr = if frac < 10 { "0" + frac.ToString() } else { frac.ToString() }
+	whole.ToString() + "." + fStr
+}
+
+/// Formats a `[0.0, 1.0]` ratio as an integer percentage string.
+pub fun FormatPercent(ratio: F64) -> String {
+	let pct = (ClampRatio(ratio) * 100.0 + 0.5) as I64
+	pct.ToString() + "%"
+}
+
+/// Returns `true` when `haystack` contains the exact byte sequence `needle`.
+@NoGC
+pub fun ContainsStr(haystack: String, needle: String) -> Bool {
+	let h = haystack.Bytes()
+	let n = needle.Bytes()
+	let hLen = h.Len()
+	let nLen = n.Len()
+	if nLen == 0 { return true }
+	if nLen > hLen { return false }
+	let maxStart = hLen - nLen
+	var i: I64 = 0
+	for i <= maxStart {
+		var ok = true
+		var j: I64 = 0
+		for j < nLen {
+			if h[i + j] != n[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok { return true }
+		i += 1
+	}
+	false
+}
+
+/// Creates a pre-seeded capacity-1 `Channel[Bool]` binary semaphore.
+fun OpsNewLock() -> Channel[Bool] {
+	let ch = Channel[Bool].New(1)
+	_ = ch.TrySend(true)
+	ch
+}
+
+/// Acquires the binary semaphore.
+fun OpsAcquireLock(ch: Channel[Bool]) {
+	_ = <-ch
+}
+
+/// Releases the binary semaphore.
+fun OpsReleaseLock(ch: Channel[Bool]) {
+	_ = ch.TrySend(true)
+}
