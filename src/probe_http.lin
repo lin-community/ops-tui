@@ -34,7 +34,7 @@ def GroveHttpProbe {
 			followRedirects: false
 			enableCookies: false
 			maxRetries: 0
-			pool: ghttp.PoolOptions{ enabled: false }
+			pool: ghttp.PoolOptions{ enabled: true }
 		}
 		let client = match ghttp.Client.New(opts) {
 			.Ok(c) => c

@@ -8,6 +8,6 @@ description_zh = "基于 tui、sysinfo 与 grove.http 构建的零 FFI 全屏运
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/tui" = ">=0.1.0"
-"lin-community/sysinfo" = ">=0.1.0"
-"lin-community/grove" = ">=0.3.3"
+"lin-community/tui" = ">=0.1.1"
+"lin-community/sysinfo" = ">=0.1.1"
+"lin-community/grove" = ">=0.5.2"
