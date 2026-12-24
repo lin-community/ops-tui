@@ -10,4 +10,4 @@ license = "Apache-2.0"
 [dependencies]
 "lin-community/tui" = ">=0.1.1"
 "lin-community/sysinfo" = ">=0.1.1"
-"lin-community/grove" = ">=0.5.2"
+"lin-community/grove" = ">=0.6.0"
